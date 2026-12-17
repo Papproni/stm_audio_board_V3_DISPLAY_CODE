@@ -49,6 +49,7 @@ void ILI9341_EndOfDrawBitmap(void);
 
 void LCD_WR_REG(uint8_t data);
 void LCD_IO_WriteMultipleData(uint8_t *pData, uint32_t Size);
+uint8_t ILI9341_OnDmaTxCplt(void);
 
 
 #define SPI5_NSS_Pin ILI9341_CS_Pin

@@ -43,6 +43,18 @@ from Original source:
 #define Z_THRESHOLD_INT	75
 #define MSEC_THRESHOLD  3
 #define PRESS_DEBOUNCE  2     // require this many consecutive "finger down" samples before reporting a touch (drops single-sample EMI/mechanical ghost taps)
+// Spacing between two XPT2046 reads inside one sweep, in ms.
+// 0 = the whole sweep runs inline inside a single XPT2046_Update call
+// (~0.4 ms worst case, finger-down): touch state refreshes every GUI
+// tick and nothing blocks. Any value > 0 tick-quantizes the sweep
+// instead - each sampleTouch call completes at most one read because
+// the conversion window spans the tick gap - so a finger-down sweep
+// needs ~10 calls and press/release reporting gets several times
+// slower. The old blocking code used 6 ms here (tuned empirically on
+// this EMI-heavy board); raise it ONLY if reads prove noisy, and note
+// that if spacing is truly needed, driving the stepper from a timer
+// ISR beats a large value here.
+#define XPT2046_CONV_DELAY_MS 0
 
 extern SPI_HandleTypeDef hspi1;
 extern void Error_Handler(void);
@@ -69,24 +81,51 @@ static void XPT2046_Write_Byte(uint8_t num)
 //	__HAL_SPI_DISABLE(&hspi1);
 }
 
-static uint16_t XPT2046_Read_AD(uint8_t CMD)
+// --- Non-blocking touch sweep state machine -------------------------------
+// A "sweep" is the sequence of XPT2046 reads producing one (x, y, z) sample.
+// It used to run to completion inside XPT2046_Update with a HAL_Delay(6)
+// between reads: up to ~54 ms of blocking per GUI tick. Now each tick
+// advances the machine by the reads whose conversion window has elapsed;
+// the individual SPI transfers are a few tens of us and stay inline.
+// Between sweeps the last established touch state is re-reported every tick
+// so TouchGFX never sees a spurious release (sampleTouch must stay true for
+// every tick the finger is on the pad).
+
+typedef enum {
+	TS_PHASE_IDLE = 0,	// no sweep running
+	TS_PHASE_SEND,		// CS low + command byte out; conversion window starts
+	TS_PHASE_RECV,		// window elapsed: clock in 16 bits, CS high
+	TS_PHASE_DECIDE,	// Z1/Z2 done: append axis reads or skip them
+	TS_PHASE_DONE		// sweep finished; finalized outside the stepper
+} TS_Phase_t;
+
+static struct {
+	TS_Phase_t phase;
+	uint8_t  plan[10];		// command bytes of the current sweep
+	uint8_t  plan_len;
+	uint8_t  step;			// index of the next plan entry to send
+	uint16_t vals[10];		// 12-bit result per plan entry
+	uint32_t window_tick;	// earliest tick the pending read may be clocked in
+	uint32_t ptime;			// tick of the last completed sweep (rate gate)
+	uint8_t  press_count;	// consecutive-samples debounce counter
+	uint8_t  report;		// last sweep established an active touch
+	uint16_t last_x;		// held coordinates re-reported between sweeps
+	uint16_t last_y;
+} xpt;
+
+// Clock in one 16-bit conversion result. Call with CS already low and the
+// conversion window elapsed. Returns the 12-bit raw value (old Read_AD math).
+static uint16_t XPT2046_ReceiveRaw(void)
 {
 	uint8_t num[2];
-	uint16_t ret;
-
-	T_CS_OFF;
-	XPT2046_Write_Byte(CMD);
-	HAL_Delay(6);
 
 	hspi1.Instance->CR2 |= SPI_DATASIZE_16BIT; // Set 16 bit mode
-//	__HAL_SPI_ENABLE(&hspi1);
 	if (HAL_SPI_Receive(&hspi1, num, 1, 1000) != HAL_OK) {
 		Error_Handler();
 	}
-//	__HAL_SPI_DISABLE(&hspi1);
 	T_CS_ON;
 
-	ret = num[0] << 8 | num[1];
+	uint16_t ret = (uint16_t)num[0] << 8 | num[1];
 	ret >>= 3;
 	ret &= (1<<12)-1;
 
@@ -112,54 +151,148 @@ void XPT2046_Init(void)
 	XPT2046_initilazed = 1;
 }
 
-void XPT2046_Update(uint16_t *x, uint16_t *y)
+// Re-report the established touch state on ticks where no sweep completed.
+// TouchGFX requires sampleTouch to keep reporting an active touch (held
+// coordinates) for every tick the finger stays on the pad, otherwise its
+// debounce emits a spurious RELEASED mid-press.
+static void XPT2046_ReportHeld(uint16_t *x, uint16_t *y)
+{
+	if (xpt.report) {
+		*x = xpt.last_x;
+		*y = xpt.last_y;
+	}
+}
+
+// Finish a completed sweep: pressure debounce + axis averaging, same
+// arithmetic as the old blocking implementation.
+static void XPT2046_FinalizeSweep(uint16_t *x, uint16_t *y, uint32_t now)
 {
 	int16_t data[6];
-	static uint32_t ptime = 0;
-	static uint8_t press_count = 0; // consecutive "finger down" samples (debounce)
+	int32_t z = (int32_t)xpt.vals[0] + 4095 - (int32_t)xpt.vals[1];
+
+	if (xpt.plan_len == 9) {
+		// finger-down sweep: dummy + 4 axis samples, then the final X/Y
+		data[0] = xpt.vals[3];
+		data[1] = xpt.vals[4];
+		data[2] = xpt.vals[5];
+		data[3] = xpt.vals[6];
+		data[4] = xpt.vals[7];
+		data[5] = xpt.vals[8];
+	} else {
+		data[0] = data[1] = data[2] = data[3] = 0;
+		data[4] = xpt.vals[2];
+		data[5] = xpt.vals[3];
+	}
+
+	xpt.ptime = now;
+	if (z < 0) z = 0;
+
+	// Debounce the "finger down" decision: only report a touch once it has been
+	// present for PRESS_DEBOUNCE consecutive samples. A single noisy sample (EMI
+	// from the audio circuitry, or the top film briefly touching the bottom layer)
+	// no longer becomes a phantom tap; a real finger stays down for many samples
+	// so this only adds ~PRESS_DEBOUNCE sweeps of press latency. Decay (not full
+	// reset): one glitchy sample mid-touch won't drop the state.
+	if (z >= Z_THRESHOLD) {
+		if (xpt.press_count < PRESS_DEBOUNCE) xpt.press_count++;
+	} else {
+		if (xpt.press_count > 0) xpt.press_count--;
+	}
+
+	xpt.last_x = (uint16_t)besttwoavg( data[0], data[2], data[4] );
+	xpt.last_y = (uint16_t)besttwoavg( data[1], data[3], data[5] );
+
+	if (xpt.press_count >= PRESS_DEBOUNCE) {
+		xpt.report = 1;
+		*x = xpt.last_x;
+		*y = xpt.last_y;
+	} else {
+		xpt.report = 0;
+	}
+
+	xpt.phase = TS_PHASE_IDLE;
+}
+
+// Non-blocking: advances the touch sweep state machine as far as timing
+// allows and returns. *x/*y are written only when an active touch is
+// established; otherwise the caller's pre-filled sentinels stay, which
+// XPT2046_IsReasonable() rejects as "no touch".
+void XPT2046_Update(uint16_t *x, uint16_t *y)
+{
+	uint32_t now = HAL_GetTick();
 
 	if (XPT2046_initilazed == 0) {
 		return;
 	}
 
-	if (HAL_GetTick() - ptime < MSEC_THRESHOLD) {
+	if (xpt.phase == TS_PHASE_IDLE) {
+		if ((now - xpt.ptime) < MSEC_THRESHOLD) {
+			XPT2046_ReportHeld(x, y);
+			return;
+		}
+		// Start a new sweep: pressure samples Z1/Z2 first; the axis reads are
+		// appended once Z is known (skipped entirely when no finger is down).
+		xpt.plan[0] = 0xb1; // z1
+		xpt.plan[1] = 0xc1; // z2
+		xpt.plan_len = 2;
+		xpt.step = 0;
+		xpt.phase = TS_PHASE_SEND;
+	}
+
+	// Every inline SPI step is a few tens of us; anything waiting on a
+	// conversion window returns and resumes on a later tick - no HAL_Delay.
+	while (xpt.phase != TS_PHASE_DONE) {
+		if (xpt.phase == TS_PHASE_SEND) {
+			T_CS_OFF;
+			XPT2046_Write_Byte(xpt.plan[xpt.step]);
+			xpt.window_tick = HAL_GetTick() + XPT2046_CONV_DELAY_MS;
+			xpt.phase = TS_PHASE_RECV;
+			continue;
+		}
+		if (xpt.phase == TS_PHASE_RECV) {
+			if ((int32_t)(HAL_GetTick() - xpt.window_tick) < 0) {
+				break; // window not elapsed yet; resume on a later tick
+			}
+			xpt.vals[xpt.step] = XPT2046_ReceiveRaw();
+			xpt.step++;
+			if (xpt.step == 2 && xpt.plan_len == 2) {
+				xpt.phase = TS_PHASE_DECIDE;
+			} else if (xpt.step < xpt.plan_len) {
+				xpt.phase = TS_PHASE_SEND;
+			} else {
+				xpt.phase = TS_PHASE_DONE;
+			}
+			continue;
+		}
+		if (xpt.phase == TS_PHASE_DECIDE) {
+			int32_t z = (int32_t)xpt.vals[0] + 4095 - (int32_t)xpt.vals[1];
+			if (z >= Z_THRESHOLD) {
+				xpt.plan[2] = 0x91; // dummy 1st X measure
+				xpt.plan[3] = 0x91;
+				xpt.plan[4] = 0xd1;
+				xpt.plan[5] = 0x91;
+				xpt.plan[6] = 0xd1;
+				xpt.plan[7] = 0x91;
+				xpt.plan[8] = 0xd0;
+				xpt.plan_len = 9;
+			} else {
+				// no finger: skip the axis burst, keep only the final X/Y
+				xpt.plan[2] = 0x91;
+				xpt.plan[3] = 0xd0;
+				xpt.plan_len = 4;
+			}
+			xpt.phase = TS_PHASE_SEND;
+			continue;
+		}
+		break; // defensive: unknown phase
+	}
+
+	if (xpt.phase == TS_PHASE_DONE) {
+		XPT2046_FinalizeSweep(x, y, now);
 		return;
 	}
 
-	int16_t z1 = XPT2046_Read_AD(0xb1); // z1
-	int32_t z = z1 + 4095;
-	int16_t z2 = XPT2046_Read_AD(0xc1); // z2
-	z -= z2;
-	if (z >= Z_THRESHOLD) {
-		XPT2046_Read_AD(0x91);  // dummy 1st X measure
-		data[0] = XPT2046_Read_AD(0x91);
-		data[1] = XPT2046_Read_AD(0xd1);
-		data[2] = XPT2046_Read_AD(0x91);
-		data[3] = XPT2046_Read_AD(0xd1);
-	} else {
-		data[0] = data[1] = data[2] = data[3] = 0;
-	}
-	data[4] = XPT2046_Read_AD(0x91);
-	data[5] = XPT2046_Read_AD(0xd0);
-	ptime = HAL_GetTick();
-	if (z < 0) z = 0;
-	int16_t intx = besttwoavg( data[0], data[2], data[4] );
-	int16_t inty = besttwoavg( data[1], data[3], data[5] );
-
-	// Debounce the "finger down" decision: only report a touch once it has been
-	// present for PRESS_DEBOUNCE consecutive samples. A single noisy sample (EMI
-	// from the audio circuitry, or the top film briefly touching the bottom layer)
-	// no longer becomes a phantom tap; a real finger stays down for many samples so
-	// this only adds ~PRESS_DEBOUNCE*MSEC_THRESHOLD (~6 ms) of press latency.
-	if (z >= Z_THRESHOLD) {
-		if (press_count < PRESS_DEBOUNCE) press_count++;
-	} else {
-		if (press_count > 0) press_count--; // decay, not full reset: one glitchy sample mid-touch won't drop the state
-	}
-	if (press_count >= PRESS_DEBOUNCE) {
-		*x = intx;
-		*y = inty;
-	}
+	XPT2046_ReportHeld(x, y);
 }
 
 uint8_t XPT2046_IsReasonable(uint16_t x, uint16_t y)

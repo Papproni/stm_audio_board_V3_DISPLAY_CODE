@@ -695,7 +695,12 @@ static void MX_TIM2_Init(void)
 
   /* USER CODE END TIM2_Init 1 */
   htim2.Instance = TIM2;
-  htim2.Init.Prescaler = 994;
+  // ~60 Hz vsync: TIM2 kernel clock is 275 MHz (APB1 /2 + timer x2 rule),
+  // so 275e6 / (4583+1) / (999+1) = 59.99 Hz. This paces the TouchGFX frame
+  // pump; at the old 994/999 setting it ran at ~276 Hz, which let partial
+  // GRAM writes land far more often mid-panel-scanout (visible tearing on
+  // this SPI-driven ILI9341, which has no TE sync). Keep .ioc in sync.
+  htim2.Init.Prescaler = 4583;
   htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
   htim2.Init.Period = 999;
   htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;

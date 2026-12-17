@@ -24,6 +24,11 @@ void touchgfxDisplayDriverTransmitBlock(uint8_t* pixels, uint16_t x, uint16_t y,
 void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi)
 {
 	if (hspi->Instance == SPI5) {
+		// LCD_IO_WriteMultipleData completions carry their own flag; they are
+		// not TouchGFX block transfers and must not touch that state.
+		if (ILI9341_OnDmaTxCplt()) {
+			return;
+		}
 		ILI9341_EndOfDrawBitmap();
 		isTransmittingData = 0;
 		DisplayDriver_TransferCompleteCallback();

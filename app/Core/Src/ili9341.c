@@ -48,6 +48,7 @@ typedef enum {
 extern void Error_Handler(void);
 extern SPI_HandleTypeDef hspi5;
 static __IO uint8_t spiDmaTransferComplete;
+static __IO uint8_t spiDmaIsMultiWrite;
 
 void ILI9341_Reset(void);
 void ILI9341_SoftReset(void);
@@ -301,24 +302,46 @@ static void LCD_WR_DATA(uint8_t data)
 	}
 }
 
+// DMA-based multi-pixel write (Size 16-bit pixels -> Size*2 bytes).
+// Swaps byte order in place, like ILI9341_DrawBitmap. Caller must not call
+// this while a TouchGFX block transfer is in flight: SPI5 has a single TX
+// DMA stream and HAL would return HAL_BUSY.
+// Waits for completion, bounded so a missed completion IRQ cannot hang the
+// GUI thread into an IWDG reset.
 void LCD_IO_WriteMultipleData(uint8_t *pData, uint32_t Size)
 {
 	/* Swap endianes */
 	ConvHL(pData, (int32_t)Size*2);
 
 	DC_H();
-//	HAL_SPI_Transmit(&hspi5, (uint8_t*)pData, Size * 2, HAL_MAX_DELAY);
 	spiDmaTransferComplete = 0;
-	HAL_SPI_Transmit_DMA(&hspi5, pData, Size*2 );
-	//HAL_SPI_Transmit_DMA(&hspi5, (uint8_t*)pData, Size );
-	while(spiDmaTransferComplete == 0);
+	spiDmaIsMultiWrite = 1;
+	if (HAL_SPI_Transmit_DMA(&hspi5, pData, Size*2) != HAL_OK) {
+		spiDmaIsMultiWrite = 0;
+		Error_Handler();
+	}
+	uint32_t startTick = HAL_GetTick();
+	while (spiDmaTransferComplete == 0) {
+		if ((HAL_GetTick() - startTick) > 2000) {
+			spiDmaIsMultiWrite = 0;
+			Error_Handler();
+		}
+	}
 }
-/*
-void HAL_SPI_TxCpltCallback(SPI_HandleTypeDef *hspi)
+
+// Completion hook for the shared SPI5 HAL_SPI_TxCpltCallback.
+// Returns 1 if the completed DMA transfer belonged to
+// LCD_IO_WriteMultipleData (the caller must then skip all TouchGFX
+// transfer bookkeeping), 0 for a TouchGFX block transfer.
+uint8_t ILI9341_OnDmaTxCplt(void)
 {
-	spiDmaTransferComplete = 1;
+	if (spiDmaIsMultiWrite) {
+		spiDmaIsMultiWrite = 0;
+		spiDmaTransferComplete = 1;
+		return 1;
+	}
+	return 0;
 }
-*/
 
 static void LCD_direction(LCD_Horizontal_t direction)
 {
