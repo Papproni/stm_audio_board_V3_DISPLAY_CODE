@@ -12,6 +12,7 @@ public:
     virtual void setupScreen();
     virtual void tearDownScreen();
     void updatescreen();
+    void set_scroll_from_pot(uint32_t pot);
 
     virtual void btn_DSP_fw_update_pressed();
 protected:

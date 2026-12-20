@@ -125,6 +125,20 @@ static void set_fx_table_offset (struct sab_intercom_st* self, uint16_t offset_u
 	sab_i2c_note_result(st == HAL_OK);
 }
 
+// Case-insensitive "a < b" for two fx_data_tst names. Bounded by the 10-byte
+// name field, so a missing terminator can never read past the struct.
+static int fx_name_ci_lt(const fx_data_tst *a, const fx_data_tst *b){
+	for(uint32_t k_u32 = 0u; k_u32 < sizeof(a->name); k_u32++){
+		char ca = a->name[k_u32];
+		char cb = b->name[k_u32];
+		if((ca >= 'a') && (ca <= 'z')){ ca = (char)(ca - 32); }
+		if((cb >= 'a') && (cb <= 'z')){ cb = (char)(cb - 32); }
+		if(ca != cb){ return (ca < cb); }
+		if(ca == '\0'){ return 0; }
+	}
+	return 0;
+}
+
 static void get_implemented_effects  (struct sab_intercom_st* self){
 
 
@@ -160,6 +174,21 @@ static void get_implemented_effects  (struct sab_intercom_st* self){
 						SAB_I2C_TIMEOUT_MS);
 		sab_i2c_note_result(st == HAL_OK);
 		offset_u32 += chunk_bytes_u32;
+	}
+
+	// Present the list alphabetically (case-insensitive): the add-effect screen walks
+	// and renders this table, and selection transmits the effect NAME + color
+	// (screen_add_effectPresenter::add_effect), never a table index, so this reorder
+	// is purely cosmetic - the DSP keeps its own catalog order and resolves slots by
+	// name. Stable insertion sort; the table is tiny (<= NUM_OF_MAX_FX entries).
+	for(uint32_t i_u32 = 1u; i_u32 < (uint32_t)self->num_of_implemented_effects; i_u32++){
+		fx_data_tst key = self->implemented_fx_data_ptr[i_u32];
+		uint32_t j_u32 = i_u32;
+		while(j_u32 > 0u && fx_name_ci_lt(&key, &self->implemented_fx_data_ptr[j_u32 - 1u])){
+			self->implemented_fx_data_ptr[j_u32] = self->implemented_fx_data_ptr[j_u32 - 1u];
+			j_u32--;
+		}
+		self->implemented_fx_data_ptr[j_u32] = key;
 	}
 }
 
